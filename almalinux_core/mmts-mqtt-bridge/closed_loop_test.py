@@ -11,6 +11,14 @@ import requests
 import threading
 import pytz
 
+def report_cycle_tick(batch_id, gui_port, completed_cycles):
+    try:
+        requests.post(f'http://127.0.0.1:{gui_port}/task2/cycle_tick',
+                json={'batch_name': batch_id, 'completed_cycles': completed_cycles},
+                timeout=5)
+    except requests.exceptions.RequestException as e:
+        PrintCls.print(f'[WARN] could not report cycle tick to GUI: {e}')
+
 def arguments():
     def safe_path(value):
         import re
@@ -157,6 +165,24 @@ def wait_for_status(target_code, db_config, check_interval=1):
             
         time.sleep(check_interval)
 
+def watch_cycle_progress(stop_event, db_config, gui_port, batch_id, target_code=5, poll_interval=15):
+    """
+    Runs in a background thread during the autonomous N-cycle run (after set_B).
+    Counts rising edges into `target_code` as completed thermal cycles.
+    """
+    last_code = None
+    cycles_seen = 0
+    while not stop_event.is_set():
+        code = get_system_status(db_config)
+        if code == target_code and last_code != target_code:
+            cycles_seen += 1
+            PrintCls.cycle_count = cycles_seen
+            PrintCls.print(f"[CYCLE_WATCH] Detected cycle {cycles_seen} (status entered code {target_code})")
+            report_cycle_tick(batch_id, gui_port, cycles_seen)
+        if code is not None:
+            last_code = code
+        stop_event.wait(poll_interval)
+
 def get_current_temperature(db_config: dict) -> float:
     """
     Fetch the latest average air temperature (avg_air_temp_c) from the avg1m_air_humidity database view
@@ -283,6 +309,7 @@ class GUI_Fetched_Info:
 
         ### example --stations_and_modules='moduleID1L:320ML53WDNT0893,moduleID1C:320ML53WDNT0841,moduleID1R:,moduleID2L:,moduleID2C:,moduleID2R:,moduleID3L:,moduleID3C:,moduleID3R:,moduleID4L:,moduleID4C:,moduleID4R:,moduleID5L:,moduleID5C:,moduleID5R:,moduleID6L:,moduleID6C:,moduleID6R:,moduleID7L:,moduleID7C:,moduleID7R:,moduleID8L:,moduleID8C:,moduleID8R:'
         self.station_and_moduleID = ','.join( [ f'{key}:{val}' for key,val in fetchedDICT.items() if 'moduleID' in key ] )
+        self.batch = fetchedDICT.get('batch', '')
     def __str__(self):
         return str({ k:v for k,v in vars(self).items() if "__" not in k })
     def __repr__(self):
@@ -312,11 +339,9 @@ def fetch_modules_from_gui(port=5001) -> GUI_Fetched_Info:
         PrintCls.print(f"[ERROR] Failed to connect to Flask GUI to retrieve module ID; ensure web server is running on port {port}. ({e})")
         sys.exit(1)
 
-def run_iv_curve_test(batch_id, modules_dict, iteration, target_temp, db_config, max_voltage=500, inspector='no user', mmtsGUIpath='', nCYCLE = 5)->bool:
+def run_iv_curve_test(batch_id, modules_dict, iteration, target_temp, db_config, max_voltage=500, inspector='no user', mmtsGUIpath='')->bool:
     """
     Trigger I-V curve scan locally on AlmaLinux and block until complete
-
-    nCYCLE means current cycle count. Do not put expected maximum cycle number.
     """
     # batch_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     current_humidity = get_current_humidity(db_config)
@@ -331,7 +356,7 @@ def run_iv_curve_test(batch_id, modules_dict, iteration, target_temp, db_config,
     cd "{mmtsGUIpath}" && \
     source init_bash_vars.sh && \
     source .venv/bin/activate && \
-    make -f makefile_task3 run {module_args} iteration='{iteration}' currentTEMPERATURE='{target_temp}' currentHUMIDITY='{current_humidity}' batch='{batch_id}' maxVOLTAGE='{max_voltage}' inspector='{inspector}' cycleCOUNT='{nCYCLE}'
+    make -f makefile_task3 run {module_args} iteration='{iteration}' currentTEMPERATURE='{target_temp}' currentHUMIDITY='{current_humidity}' batch='{batch_id}' maxVOLTAGE='{max_voltage}' inspector='{inspector}'
     """
 
     PrintCls.print("[IV_TEST] Running underlying measurement routine, please wait...")
@@ -416,7 +441,7 @@ class PrintCls:
                 mesg = mesg,
                 batch = cls.batch_name,
                 iteration = cls.iteration,
-                cycleCOUNT = cls.cycle_count,
+                cycleCOUNT = '',
                 stationsANDmodules = cls.stations_and_modules
             )
 
@@ -428,7 +453,8 @@ def main(config_path)->None:
 
     args = arguments()
     config = load_config(config_path)
-    batch_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+    fetched_info = fetch_modules_from_gui(port=5001)
+    batch_id = fetched_info.batch or datetime.now().strftime("%Y%m%d-%H%M%S")
 
     host = config['database']['DB_HOST']
     database = config['database']['DB_NAME']
@@ -466,8 +492,6 @@ def main(config_path)->None:
         # Step 0: Fetch module configuration from GUI
         # ---------------------------------------------------------
         PrintCls.print("[INFO] Step0: Requesting current module ID configuration from Flask GUI...")
-
-        fetched_info = fetch_modules_from_gui(port=5001)
 
         PrintCls.print(f"[DEBUG] accessed information {fetched_info}")
         active_modules = fetched_info.active_modules
@@ -520,7 +544,6 @@ def main(config_path)->None:
             target_temp=20,
             inspector = active_inspector,
             mmtsGUIpath = args.mmts_gui_path,
-            nCYCLE = PrintCls.cycle_count,
         )
         if not success:
             PrintCls.print("[ERROR] Iteration 1 measurement failed, terminating workflow!")
@@ -552,7 +575,6 @@ def main(config_path)->None:
             target_temp=-40,
             inspector = active_inspector,
             mmtsGUIpath = args.mmts_gui_path,
-            nCYCLE = PrintCls.cycle_count,
         )
 
         if not success:
@@ -567,8 +589,16 @@ def main(config_path)->None:
         publish.single(COMMAND_TOPIC, payload="set_S", hostname=MQTT_BROKER_IP, port=PORT)
         time.sleep(10)
         PrintCls.cycle_count += 1
+        report_cycle_tick(batch_id, 5001, PrintCls.cycle_count)
         PrintCls.print("[INFO] Initiating thermal cycling procedure (set_B)")
         publish.single(COMMAND_TOPIC, payload='set_B', hostname=MQTT_BROKER_IP, port=PORT)
+        cycle_watch_stop = threading.Event()
+        cycle_watch_thread = threading.Thread(
+                target=watch_cycle_progress,
+                args=(cycle_watch_stop, DB_CONFIG, 5001, batch_id),
+                daemon=True
+        )
+        cycle_watch_thread.start()
         time.sleep(300)
 
         # ---------------------------------------------------------
@@ -576,8 +606,10 @@ def main(config_path)->None:
         # ---------------------------------------------------------
         PrintCls.print("\n[INFO] Step 5: Waiting for thermal cycle to complete and return to Standby...")
         wait_for_status(1, DB_CONFIG, 10)
+        cycle_watch_stop.set()
         PrintCls.cycle_count = num_cycles-1
-        
+        report_cycle_tick(batch_id, 5001, PrintCls.cycle_count)
+
         PrintCls.print("[INFO] Thermal cycle completed. Initiating cool down to (-40°C) again (set_A)")
         publish.single(COMMAND_TOPIC, payload='set_A', hostname=MQTT_BROKER_IP, port=PORT)
 
@@ -599,7 +631,6 @@ def main(config_path)->None:
             max_voltage=850,
             inspector = active_inspector,
             mmtsGUIpath = args.mmts_gui_path,
-            nCYCLE = PrintCls.cycle_count,
         )
         if not success:
             PrintCls.print("[ERROR] Step 6 measurement failed, executing emergency abort sequence!")
@@ -618,7 +649,8 @@ def main(config_path)->None:
         PrintCls.print("\n[INFO] Step 8: Waiting for system temperature to return to 20°C for final measurement...")
         wait_for_temperature(20.0, DB_CONFIG)
         PrintCls.cycle_count = num_cycles
-        
+        report_cycle_tick(batch_id, 5001, PrintCls.cycle_count)
+
         PrintCls.print("[INFO] System reached 20°C target state; waiting 600s to ensure thermal equilibrium...")
         time.sleep(600)
 
@@ -633,7 +665,6 @@ def main(config_path)->None:
             max_voltage=850,
             inspector = active_inspector,
             mmtsGUIpath = args.mmts_gui_path,
-            nCYCLE = PrintCls.cycle_count,
         )
 
         PrintCls.print("\n[INFO] Test completed successfully; data saved, system safely returned to Standby.")
